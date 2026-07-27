@@ -29,6 +29,8 @@ groupDoubleBottom = "Double Bottom"
 groupHeadShoulders = "Head and Shoulders"
 groupRisk = "Risk Management"
 groupConfidence = "AI Confidence"
+groupMarketStructure = "Market Structure"
+groupEqualLevels = "Equal High/Low"
 
 showEMA = input.bool(true, "Show EMAs", group=groupDisplay)
 showPivots = input.bool(true, "Show Confirmed Pivots", group=groupDisplay)
@@ -69,6 +71,24 @@ useAtrStop = input.bool(true, "Use ATR Stop Buffer", group=groupRisk)
 rsiLength = input.int(14, "RSI Length", minval=1, group=groupConfidence)
 confidenceAlertThreshold = input.int(80, "Alert Score Threshold", minval=0, maxval=100, group=groupConfidence)
 
+showBOS = input.bool(true, "Show BOS", group=groupMarketStructure)
+showChoch = input.bool(true, "Show CHoCH", group=groupMarketStructure)
+chochAlerts = input.bool(false, "CHoCH Alerts", group=groupMarketStructure)
+showEqualLevels = input.bool(true, "Show Equal High/Low", group=groupMarketStructure)
+showLiquiditySweeps = input.bool(true, "Show Liquidity Sweeps", group=groupMarketStructure)
+useSweepVolumeConfirmation = input.bool(false, "Volume Confirmation", group=groupMarketStructure)
+useVolatilityFilter = input.bool(true, "Ignore Low Volatility", group=groupMarketStructure)
+useBreakoutBodyFilter = input.bool(true, "Ignore Weak Breakouts", group=groupMarketStructure)
+useVolumeFilter = input.bool(true, "Require Volume Above SMA", group=groupMarketStructure)
+volumeSmaLength = input.int(20, "Volume SMA Length", minval=1, group=groupMarketStructure)
+minBodyRangeRatio = input.float(0.40, "Min Body / Range Ratio", minval=0.0, step=0.01, group=groupMarketStructure)
+bosLabelSizeInput = input.string("normal", "BOS Label Size", options=["tiny", "small", "normal", "large"], group=groupMarketStructure)
+bosLineColor = input.color(color.orange, "BOS Line Color", group=groupMarketStructure)
+
+equalLevelAtrTolerance = input.float(0.15, "Equal Level ATR Tolerance", minval=0.0, step=0.01, group=groupEqualLevels)
+equalLevelMinBars = input.int(8, "Equal Level Min Bars", minval=1, group=groupEqualLevels)
+equalLevelMaxBars = input.int(80, "Equal Level Max Bars", minval=1, group=groupEqualLevels)
+
 //==================================================
 // 2. EMA ENGINE
 //==================================================
@@ -102,6 +122,13 @@ strongVolume = hasVolumeData and volume > volumeAverage * volumeMultiplier
 
 // RSI is used as directional confirmation at the breakout candle.
 rsiValue = ta.rsi(close, rsiLength)
+volumeSmaValue = ta.sma(volume, volumeSmaLength)
+bodyRangeRatio = (high - low) > 0 ? math.abs(close - open) / (high - low) : 0.0
+atrSmaValue = ta.sma(atrValue, atrLength)
+
+isVolatileEnough = not useVolatilityFilter or atrValue >= atrSmaValue
+isBreakoutStrongEnough = not useBreakoutBodyFilter or bodyRangeRatio >= minBodyRangeRatio
+isVolumeStrongEnough = not useVolumeFilter or volume > volumeSmaValue
 
 //==================================================
 // 5. PIVOT ENGINE
@@ -210,7 +237,217 @@ else if hasConfirmedLow
     addSwing(confirmedPivotLow, bar_index - pivotRightBars, false)
 
 //==================================================
-// 7. UTILITY FUNCTIONS
+// 7. MARKET STRUCTURE ENGINE
+//==================================================
+
+getLatestSwingByType(bool isHigh) =>
+    float price = na
+    int barIndex = na
+    int index = getSwingCount() - 1
+    while index >= 0
+        if array.get(swingIsHigh, index) == isHigh
+            price := array.get(swingPrices, index)
+            barIndex := array.get(swingBarIndices, index)
+            break
+        index -= 1
+    [price, barIndex]
+
+getStructureState(float currentPrice, float previousPrice, bool isHigh) =>
+    isHigh ? (currentPrice > previousPrice ? "HH" : "LH") : (currentPrice > previousPrice ? "HL" : "LL")
+
+getBosLabelSize(string sizeInput) =>
+    sizeInput == "tiny" ? size.tiny : sizeInput == "small" ? size.small : sizeInput == "large" ? size.large : size.normal
+
+plotBosSignal(bool isBullish, int swingBar, float swingPrice, int breakoutBar, float breakoutPrice) =>
+    if showBOS and not na(swingBar) and not na(swingPrice) and not na(breakoutBar)
+        line.new(swingBar, swingPrice, breakoutBar, swingPrice, color=bosLineColor, style=line.style_dashed, width=2)
+        label.new(breakoutBar, breakoutPrice, isBullish ? "Bullish BOS" : "Bearish BOS",
+            style=isBullish ? label.style_label_up : label.style_label_down,
+            color=isBullish ? color.green : color.red, textcolor=color.white, size=getBosLabelSize(bosLabelSizeInput))
+
+var string currentHighStructure = "N/A"
+var string currentLowStructure = "N/A"
+
+var float lastBullishBosSwingHigh = na
+var int lastBullishBosSwingHighBar = na
+var float lastBearishBosSwingLow = na
+var int lastBearishBosSwingLowBar = na
+var bool bullishBosReady = false
+var bool bearishBosReady = false
+var bool bullishBosTriggered = false
+var bool bearishBosTriggered = false
+
+var float lastLowerHighPrice = na
+var int lastLowerHighBar = na
+var float lastHigherLowPrice = na
+var int lastHigherLowBar = na
+var bool bullishChochReady = false
+var bool bearishChochReady = false
+var bool bullishChochTriggered = false
+var bool bearishChochTriggered = false
+
+if hasConfirmedHigh
+    [previousHighPrice, previousHighBar] = getPreviousSameTypeSwing(true)
+    currentHighStructure := na(previousHighPrice) ? "N/A" : getStructureState(confirmedPivotHigh, previousHighPrice, true)
+
+if hasConfirmedLow
+    [previousLowPrice, previousLowBar] = getPreviousSameTypeSwing(false)
+    currentLowStructure := na(previousLowPrice) ? "N/A" : getStructureState(confirmedPivotLow, previousLowPrice, false)
+
+if hasConfirmedHigh and hasConfirmedLow
+    addSwing(confirmedPivotHigh, bar_index - pivotRightBars, true)
+    addSwing(confirmedPivotLow, bar_index - pivotRightBars, false)
+else if hasConfirmedHigh
+    addSwing(confirmedPivotHigh, bar_index - pivotRightBars, true)
+else if hasConfirmedLow
+    addSwing(confirmedPivotLow, bar_index - pivotRightBars, false)
+
+if hasConfirmedHigh
+    [previousHighPrice, previousHighBar] = getPreviousSameTypeSwing(true)
+    if not na(previousHighPrice) and not na(previousHighBar)
+        lastBullishBosSwingHigh := previousHighPrice
+        lastBullishBosSwingHighBar := previousHighBar
+        bullishBosReady := true
+        bullishBosTriggered := false
+
+if hasConfirmedLow
+    [previousLowPrice, previousLowBar] = getPreviousSameTypeSwing(false)
+    if not na(previousLowPrice) and not na(previousLowBar)
+        lastBearishBosSwingLow := previousLowPrice
+        lastBearishBosSwingLowBar := previousLowBar
+        bearishBosReady := true
+        bearishBosTriggered := false
+
+if hasConfirmedHigh and hasConfirmedLow
+    if currentHighStructure == "LH" and currentLowStructure == "LL"
+        lastLowerHighPrice := confirmedPivotHigh
+        lastLowerHighBar := bar_index - pivotRightBars
+        bullishChochReady := true
+        bullishChochTriggered := false
+    if currentHighStructure == "HH" and currentLowStructure == "HL"
+        lastHigherLowPrice := confirmedPivotLow
+        lastHigherLowBar := bar_index - pivotRightBars
+        bearishChochReady := true
+        bearishChochTriggered := false
+
+bullishBosSignal = showBOS and barstate.isconfirmed and bullishBosReady and not bullishBosTriggered and bar_index > lastBullishBosSwingHighBar and close > lastBullishBosSwingHigh and isVolatileEnough and isBreakoutStrongEnough and isVolumeStrongEnough
+bearishBosSignal = showBOS and barstate.isconfirmed and bearishBosReady and not bearishBosTriggered and bar_index > lastBearishBosSwingLowBar and close < lastBearishBosSwingLow and isVolatileEnough and isBreakoutStrongEnough and isVolumeStrongEnough
+
+bullishChochSignal = showChoch and barstate.isconfirmed and bullishChochReady and not bullishChochTriggered and bar_index > lastLowerHighBar and close > lastLowerHighPrice and isVolatileEnough and isBreakoutStrongEnough and isVolumeStrongEnough
+bearishChochSignal = showChoch and barstate.isconfirmed and bearishChochReady and not bearishChochTriggered and bar_index > lastHigherLowBar and close < lastHigherLowPrice and isVolatileEnough and isBreakoutStrongEnough and isVolumeStrongEnough
+
+if bullishBosSignal
+    plotBosSignal(true, lastBullishBosSwingHighBar, lastBullishBosSwingHigh, bar_index, close)
+    bullishBosTriggered := true
+
+if bearishBosSignal
+    plotBosSignal(false, lastBearishBosSwingLowBar, lastBearishBosSwingLow, bar_index, close)
+    bearishBosTriggered := true
+
+if bullishChochSignal
+    line.new(lastLowerHighBar, lastLowerHighPrice, bar_index, close, color=color.purple, width=2)
+    label.new(bar_index, close, "Bullish CHoCH", style=label.style_label_up, color=color.purple, textcolor=color.white, size=size.normal)
+    bullishChochTriggered := true
+
+if bearishChochSignal
+    line.new(lastHigherLowBar, lastHigherLowPrice, bar_index, close, color=color.purple, width=2)
+    label.new(bar_index, close, "Bearish CHoCH", style=label.style_label_down, color=color.purple, textcolor=color.white, size=size.normal)
+    bearishChochTriggered := true
+
+//==================================================
+// 8. EQUAL HIGH / EQUAL LOW ENGINE
+//==================================================
+
+isEqualLevel(float levelOne, float levelTwo) =>
+    math.abs(levelOne - levelTwo) <= atrValue * equalLevelAtrTolerance
+
+getEqualLevelSignal(bool isHigh) =>
+    int count = getSwingCount()
+    float levelOne = na
+    float levelTwo = na
+    int barOne = na
+    int barTwo = na
+    bool hasMatch = false
+
+    if count >= 2
+        int index = count - 1
+        while index >= 0
+            if array.get(swingIsHigh, index) == isHigh
+                levelOne := array.get(swingPrices, index)
+                barOne := array.get(swingBarIndices, index)
+                int innerIndex = index - 1
+                while innerIndex >= 0
+                    if array.get(swingIsHigh, innerIndex) == isHigh
+                        levelTwo := array.get(swingPrices, innerIndex)
+                        barTwo := array.get(swingBarIndices, innerIndex)
+                        int spacing = math.abs(barOne - barTwo)
+                        if not na(levelOne) and not na(levelTwo) and spacing >= equalLevelMinBars and spacing <= equalLevelMaxBars and isEqualLevel(levelOne, levelTwo)
+                            hasMatch := true
+                            break
+                    innerIndex -= 1
+                if hasMatch
+                    break
+            index -= 1
+
+    [hasMatch, levelOne, levelTwo, barOne, barTwo]
+
+drawEqualLevel(bool isHigh, float levelOne, float levelTwo, int barOne, int barTwo) =>
+    if showEqualLevels and not na(levelOne) and not na(levelTwo) and not na(barOne) and not na(barTwo)
+        line.new(barOne, levelOne, barTwo, levelTwo, color=color.purple, style=line.style_dashed, width=1)
+        label.new(math.min(barOne, barTwo), math.max(levelOne, levelTwo), isHigh ? "EQH" : "EQL", style=label.style_label_center, color=color.purple, textcolor=color.white, size=size.tiny)
+
+if barstate.isconfirmed and getSwingCount() >= 2
+    [equalHighMatch, equalHighOne, equalHighTwo, equalHighBarOne, equalHighBarTwo] = getEqualLevelSignal(true)
+    [equalLowMatch, equalLowOne, equalLowTwo, equalLowBarOne, equalLowBarTwo] = getEqualLevelSignal(false)
+    if equalHighMatch
+        drawEqualLevel(true, equalHighOne, equalHighTwo, equalHighBarOne, equalHighBarTwo)
+    if equalLowMatch
+        drawEqualLevel(false, equalLowOne, equalLowTwo, equalLowBarOne, equalLowBarTwo)
+
+//==================================================
+// 9. LIQUIDITY SWEEP ENGINE
+//==================================================
+
+getPreviousSwingReference(bool isHigh) =>
+    int count = getSwingCount()
+    float refPrice = na
+    int refBar = na
+    if count >= 2
+        int index = count - 2
+        while index >= 0
+            if array.get(swingIsHigh, index) == isHigh
+                refPrice := array.get(swingPrices, index)
+                refBar := array.get(swingBarIndices, index)
+                break
+            index -= 1
+    [refPrice, refBar]
+
+plotSweepSignal(bool isBullish, int sweepBar, float sweepPrice) =>
+    if showLiquiditySweeps and not na(sweepBar) and not na(sweepPrice)
+        plotshape(barstate.isconfirmed and bar_index == sweepBar, title=isBullish ? "Bullish Sweep" : "Bearish Sweep",
+            style=shape.circle, location=isBullish ? location.belowbar : location.abovebar, color=isBullish ? color.green : color.red, size=size.tiny)
+        label.new(sweepBar, sweepPrice, isBullish ? "Bullish Sweep" : "Bearish Sweep",
+            style=label.style_label_center, color=isBullish ? color.green : color.red, textcolor=color.white, size=size.tiny)
+
+if barstate.isconfirmed and getSwingCount() >= 2
+    [prevLowPrice, prevLowBar] = getPreviousSwingReference(false)
+    [prevHighPrice, prevHighBar] = getPreviousSwingReference(true)
+
+    bullishSweepCondition = not na(prevLowPrice) and not na(prevLowBar) and low < prevLowPrice and close > prevLowPrice and (not useSweepVolumeConfirmation or volume > volumeSmaValue) and isVolatileEnough and isBreakoutStrongEnough and isVolumeStrongEnough
+    bearishSweepCondition = not na(prevHighPrice) and not na(prevHighBar) and high > prevHighPrice and close < prevHighPrice and (not useSweepVolumeConfirmation or volume > volumeSmaValue) and isVolatileEnough and isBreakoutStrongEnough and isVolumeStrongEnough
+
+    if bullishSweepCondition
+        plotSweepSignal(true, bar_index, close)
+        if chochAlerts
+            alert("Bullish liquidity sweep confirmed", alert.freq_once_per_bar_close)
+
+    if bearishSweepCondition
+        plotSweepSignal(false, bar_index, close)
+        if chochAlerts
+            alert("Bearish liquidity sweep confirmed", alert.freq_once_per_bar_close)
+
+//==================================================
+// 10. UTILITY FUNCTIONS
 //==================================================
 
 // Returns a fallback value when a calculation is unavailable or invalid.
@@ -222,7 +459,7 @@ boolToText(bool value, string trueText, string falseText) =>
     value ? trueText : falseText
 
 //==================================================
-// 8. RISK MANAGEMENT ENGINE
+// 9. RISK MANAGEMENT ENGINE
 //==================================================
 
 // Returns the cash amount allowed to be lost on one trade.

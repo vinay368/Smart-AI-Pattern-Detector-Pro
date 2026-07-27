@@ -1,0 +1,874 @@
+//@version=6
+strategy(
+    title="Smart AI Pattern Detector PRO",
+    shorttitle="SAPD PRO",
+    overlay=true,
+    initial_capital=100000,
+    pyramiding=0,
+    commission_type=strategy.commission.percent,
+    commission_value=0.03,
+    process_orders_on_close=true,
+    max_labels_count=500,
+    max_lines_count=500)
+
+// Smart AI Pattern Detector PRO
+// Foundation only: market engines are calculated here; pattern recognition and
+// order logic will be added in a later version.
+
+//==================================================
+// 1. INPUTS
+//==================================================
+
+groupDisplay = "Display"
+groupEMA = "EMA Engine"
+groupATR = "ATR Engine"
+groupVolume = "Volume Engine"
+groupPivot = "Pivot Engine"
+groupDoubleTop = "Double Top"
+groupDoubleBottom = "Double Bottom"
+groupHeadShoulders = "Head and Shoulders"
+groupRisk = "Risk Management"
+groupConfidence = "AI Confidence"
+
+showEMA = input.bool(true, "Show EMAs", group=groupDisplay)
+showPivots = input.bool(true, "Show Confirmed Pivots", group=groupDisplay)
+showDashboard = input.bool(true, "Show Dashboard", group=groupDisplay)
+showRiskReward = input.bool(true, "Show Risk/Reward on Chart", group=groupDisplay)
+
+emaFastLength = input.int(20, "Fast EMA Length", minval=1, group=groupEMA)
+emaMediumLength = input.int(50, "Medium EMA Length", minval=1, group=groupEMA)
+emaSlowLength = input.int(200, "Slow EMA Length", minval=1, group=groupEMA)
+
+atrLength = input.int(14, "ATR Length", minval=1, group=groupATR)
+atrMultiplier = input.float(1.5, "ATR Multiplier", minval=0.0, step=0.1, group=groupATR)
+
+volumeLength = input.int(20, "Volume Average Length", minval=1, group=groupVolume)
+volumeMultiplier = input.float(1.5, "Strong Volume Multiplier", minval=0.0, step=0.1, group=groupVolume)
+
+pivotLeftBars = input.int(5, "Pivot Left Bars", minval=1, group=groupPivot)
+pivotRightBars = input.int(5, "Pivot Right Bars", minval=1, group=groupPivot)
+
+showDoubleTop = input.bool(true, "Show Double Top Patterns", group=groupDoubleTop)
+doubleTopAtrTolerance = input.float(1.0, "High Difference ATR Tolerance", minval=0.0, step=0.1, group=groupDoubleTop)
+doubleTopTargetBars = input.int(30, "Target Projection Bars", minval=1, maxval=100, group=groupDoubleTop)
+
+showDoubleBottom = input.bool(true, "Show Double Bottom Patterns", group=groupDoubleBottom)
+doubleBottomAtrTolerance = input.float(1.0, "Low Difference ATR Tolerance", minval=0.0, step=0.1, group=groupDoubleBottom)
+doubleBottomTargetBars = input.int(30, "Target Projection Bars", minval=1, maxval=100, group=groupDoubleBottom)
+
+showHeadShoulders = input.bool(true, "Show Head and Shoulders", group=groupHeadShoulders)
+hsShoulderToleranceAtr = input.float(1.0, "Shoulder Difference ATR Tolerance", minval=0.0, step=0.1, group=groupHeadShoulders)
+hsMinimumHeadAtr = input.float(0.5, "Minimum Head Height ATR", minval=0.0, step=0.1, group=groupHeadShoulders)
+hsTargetBars = input.int(30, "Target Projection Bars", minval=1, maxval=100, group=groupHeadShoulders)
+showInverseHeadShoulders = input.bool(true, "Show Inverse Head and Shoulders", group=groupHeadShoulders)
+
+useAccountRisk = input.bool(true, "Use Account Risk Sizing", group=groupRisk)
+accountRiskPercent = input.float(1.0, "Account Risk (%)", minval=0.1, maxval=100.0, step=0.1, group=groupRisk)
+useAtrStop = input.bool(true, "Use ATR Stop Buffer", group=groupRisk)
+
+rsiLength = input.int(14, "RSI Length", minval=1, group=groupConfidence)
+confidenceAlertThreshold = input.int(80, "Alert Score Threshold", minval=0, maxval=100, group=groupConfidence)
+
+//==================================================
+// 2. EMA ENGINE
+//==================================================
+
+emaFast = ta.ema(close, emaFastLength)
+emaMedium = ta.ema(close, emaMediumLength)
+emaSlow = ta.ema(close, emaSlowLength)
+
+bullishTrend = emaFast > emaMedium and emaMedium > emaSlow
+bearishTrend = emaFast < emaMedium and emaMedium < emaSlow
+neutralTrend = not bullishTrend and not bearishTrend
+
+plot(showEMA ? emaFast : na, "Fast EMA", color=color.teal)
+plot(showEMA ? emaMedium : na, "Medium EMA", color=color.orange)
+plot(showEMA ? emaSlow : na, "Slow EMA", color=color.purple, linewidth=2)
+
+//==================================================
+// 3. ATR ENGINE
+//==================================================
+
+atrValue = ta.atr(atrLength)
+atrOffset = atrValue * atrMultiplier
+
+//==================================================
+// 4. VOLUME ENGINE
+//==================================================
+
+volumeAverage = ta.sma(volume, volumeLength)
+hasVolumeData = not na(volume) and not na(volumeAverage)
+strongVolume = hasVolumeData and volume > volumeAverage * volumeMultiplier
+
+// RSI is used as directional confirmation at the breakout candle.
+rsiValue = ta.rsi(close, rsiLength)
+
+//==================================================
+// 5. PIVOT ENGINE
+//==================================================
+
+confirmedPivotHigh = ta.pivothigh(high, pivotLeftBars, pivotRightBars)
+confirmedPivotLow = ta.pivotlow(low, pivotLeftBars, pivotRightBars)
+
+plotshape(showPivots and barstate.isconfirmed and not na(confirmedPivotHigh), title="Pivot High", style=shape.triangledown,
+    location=location.abovebar, offset=-pivotRightBars, color=color.red, size=size.tiny)
+plotshape(showPivots and barstate.isconfirmed and not na(confirmedPivotLow), title="Pivot Low", style=shape.triangleup,
+    location=location.belowbar, offset=-pivotRightBars, color=color.green, size=size.tiny)
+
+//==================================================
+// 6. SWING ENGINE
+//==================================================
+
+// A pivot is added only after its right-side confirmation bars have closed.
+// This prevents the swing database from using developing, repainting pivots.
+const int MAX_SWINGS = 100
+
+var float[] swingPrices = array.new_float()
+var int[] swingBarIndices = array.new_int()
+var bool[] swingIsHigh = array.new_bool()
+
+// Returns the number of confirmed swings currently stored.
+getSwingCount() =>
+    array.size(swingPrices)
+
+// Returns the latest swing as [price, bar index, is high].
+getLastSwing() =>
+    float price = na
+    int barIndex = na
+    bool isHigh = false
+
+    if getSwingCount() > 0
+        int lastIndex = getSwingCount() - 1
+        price := array.get(swingPrices, lastIndex)
+        barIndex := array.get(swingBarIndices, lastIndex)
+        isHigh := array.get(swingIsHigh, lastIndex)
+
+    [price, barIndex, isHigh]
+
+// Returns the swing immediately preceding the latest swing.
+getPreviousSwing() =>
+    float price = na
+    int barIndex = na
+    bool isHigh = false
+
+    if getSwingCount() > 1
+        int previousIndex = getSwingCount() - 2
+        price := array.get(swingPrices, previousIndex)
+        barIndex := array.get(swingBarIndices, previousIndex)
+        isHigh := array.get(swingIsHigh, previousIndex)
+
+    [price, barIndex, isHigh]
+
+// Appends one confirmed pivot and keeps all parallel arrays synchronized.
+addSwing(float price, int barIndex, bool isHigh) =>
+    array.push(swingPrices, price)
+    array.push(swingBarIndices, barIndex)
+    array.push(swingIsHigh, isHigh)
+
+    if getSwingCount() > MAX_SWINGS
+        array.shift(swingPrices)
+        array.shift(swingBarIndices)
+        array.shift(swingIsHigh)
+
+// Returns the previous confirmed swing of the same kind as the supplied pivot.
+getPreviousSameTypeSwing(bool isHigh) =>
+    float price = na
+    int barIndex = na
+
+    int index = getSwingCount() - 1
+    while index >= 0
+        if array.get(swingIsHigh, index) == isHigh
+            price := array.get(swingPrices, index)
+            barIndex := array.get(swingBarIndices, index)
+            break
+        index -= 1
+
+    [price, barIndex]
+
+// Confirmed pivots are processed once on a closed bar. If both are present,
+// chronological bar position determines the insertion order.
+bool hasConfirmedHigh = barstate.isconfirmed and not na(confirmedPivotHigh)
+bool hasConfirmedLow = barstate.isconfirmed and not na(confirmedPivotLow)
+
+// Classify only a newly confirmed pivot. Existing classifications never change.
+string latestSwingType = na
+if hasConfirmedHigh
+    [previousHighPrice, previousHighBar] = getPreviousSameTypeSwing(true)
+    latestSwingType := na(previousHighPrice) ? na : confirmedPivotHigh > previousHighPrice ? "HH" : "LH"
+else if hasConfirmedLow
+    [previousLowPrice, previousLowBar] = getPreviousSameTypeSwing(false)
+    latestSwingType := na(previousLowPrice) ? na : confirmedPivotLow > previousLowPrice ? "HL" : "LL"
+
+if hasConfirmedHigh and hasConfirmedLow
+    // A single bar can technically qualify as both a pivot high and low.
+    // Store the high first, then the low, to preserve deterministic ordering.
+    addSwing(confirmedPivotHigh, bar_index - pivotRightBars, true)
+    addSwing(confirmedPivotLow, bar_index - pivotRightBars, false)
+else if hasConfirmedHigh
+    addSwing(confirmedPivotHigh, bar_index - pivotRightBars, true)
+else if hasConfirmedLow
+    addSwing(confirmedPivotLow, bar_index - pivotRightBars, false)
+
+//==================================================
+// 7. UTILITY FUNCTIONS
+//==================================================
+
+// Returns a fallback value when a calculation is unavailable or invalid.
+safeDivide(float numerator, float denominator, float fallback) =>
+    na(denominator) or denominator == 0.0 ? fallback : numerator / denominator
+
+// Converts a boolean state to a compact, reusable display string.
+boolToText(bool value, string trueText, string falseText) =>
+    value ? trueText : falseText
+
+//==================================================
+// 8. RISK MANAGEMENT ENGINE
+//==================================================
+
+// Returns the cash amount allowed to be lost on one trade.
+getRiskCapital() =>
+    float equity = na(strategy.equity) ? strategy.initial_capital : strategy.equity
+    useAccountRisk ? equity * accountRiskPercent / 100.0 : equity
+
+// Calculates quantity from entry-to-stop distance. syminfo.pointvalue keeps
+// the calculation compatible with instruments whose point value is not one.
+getPositionSize(float entryPrice, float stopPrice) =>
+    float stopDistance = math.abs(entryPrice - stopPrice)
+    float pointValue = syminfo.pointvalue > 0.0 ? syminfo.pointvalue : 1.0
+    float riskPerUnit = stopDistance * pointValue
+    float rawQuantity = safeDivide(getRiskCapital(), riskPerUnit, 0.0)
+    math.max(rawQuantity, 0.0)
+
+// Returns reward divided by risk. A value of 2.0 means two units of reward for
+// every one unit of risk.
+getRiskReward(float entryPrice, float stopPrice, float targetPrice) =>
+    float risk = math.abs(entryPrice - stopPrice)
+    float reward = math.abs(targetPrice - entryPrice)
+    safeDivide(reward, risk, na)
+
+// Adds the configured ATR buffer on the protective side of a trade.
+getAtrStop(float referencePrice, bool isLong) =>
+    useAtrStop ? referencePrice + (isLong ? -atrOffset : atrOffset) : referencePrice
+
+var float activeRiskReward = na
+var float activePositionSize = na
+var int activeConfidenceScore = 0
+var string activeConfidenceLevel = "LOW"
+
+// Weighted score: EMA 20, volume 20, ATR 10, symmetry 20, breakout 15, RSI 15.
+getConfidenceScore(bool emaConfirmed, bool volumeConfirmed, bool atrConfirmed, bool symmetryConfirmed, bool breakoutConfirmed, bool rsiConfirmed) => (emaConfirmed ? 20 : 0) + (volumeConfirmed ? 20 : 0) + (atrConfirmed ? 10 : 0) + (symmetryConfirmed ? 20 : 0) + (breakoutConfirmed ? 15 : 0) + (rsiConfirmed ? 15 : 0)
+
+getConfidenceLevel(int score) =>
+    score >= 80 ? "HIGH" : score >= 50 ? "MEDIUM" : "LOW"
+
+// ATR is considered active when current volatility is at or above its recent
+// average. Breakout strength requires a decisive candle body.
+atrVolatilityConfirmed = not na(atrValue) and atrValue >= ta.sma(atrValue, atrLength)
+breakoutBodyStrength = safeDivide(math.abs(close - open), high - low, 0.0) >= 0.6
+
+//==================================================
+// 8. DOUBLE TOP DETECTION
+//==================================================
+
+// The fixed spacing limits are part of the pattern definition.
+const int DOUBLE_TOP_MIN_BARS = 8
+const int DOUBLE_TOP_MAX_BARS = 80
+
+// Candidate state is created only after the second high has been confirmed.
+var bool doubleTopCandidateActive = false
+var float candidateFirstHighPrice = na
+var int candidateFirstHighBar = na
+var float candidateNeckline = na
+var int candidateNecklineBar = na
+var float candidateSecondHighPrice = na
+var int candidateSecondHighBar = na
+var bool candidateSymmetryValid = false
+
+// Last confirmed trade levels are exposed as series values for alerts and
+// future integrations. They remain unchanged until another valid signal occurs.
+var float doubleTopEntry = na
+var float doubleTopStoploss = na
+var float doubleTopTarget1 = na
+var float doubleTopTarget2 = na
+var float doubleTopTarget3 = na
+bool doubleTopSignal = false
+
+// A new confirmed high can complete exactly the High -> Low -> High sequence.
+// The first and second highs are compared against the intervening swing low.
+if hasConfirmedHigh and getSwingCount() >= 3
+    int lastIndex = getSwingCount() - 1
+    int firstHighIndex = lastIndex - 2
+    bool sequenceIsDoubleTop = array.get(swingIsHigh, firstHighIndex) and not array.get(swingIsHigh, lastIndex - 1) and array.get(swingIsHigh, lastIndex)
+
+    if sequenceIsDoubleTop
+        float firstHighPrice = array.get(swingPrices, firstHighIndex)
+        int firstHighBar = array.get(swingBarIndices, firstHighIndex)
+        float necklinePrice = array.get(swingPrices, lastIndex - 1)
+        int necklineBar = array.get(swingBarIndices, lastIndex - 1)
+        float secondHighPrice = array.get(swingPrices, lastIndex)
+        int secondHighBar = array.get(swingBarIndices, lastIndex)
+        int highSpacing = secondHighBar - firstHighBar
+        float highDifference = math.abs(firstHighPrice - secondHighPrice)
+        bool spacingValid = highSpacing >= DOUBLE_TOP_MIN_BARS and highSpacing <= DOUBLE_TOP_MAX_BARS
+        bool priceValid = highDifference <= atrValue * doubleTopAtrTolerance
+
+        if spacingValid and priceValid
+            doubleTopCandidateActive := true
+            candidateFirstHighPrice := firstHighPrice
+            candidateFirstHighBar := firstHighBar
+            candidateNeckline := necklinePrice
+            candidateNecklineBar := necklineBar
+            candidateSecondHighPrice := secondHighPrice
+            candidateSecondHighBar := secondHighBar
+            candidateSymmetryValid := priceValid
+
+// A breakout is evaluated only on a closed candle after the second high.
+// The breakout candle must also have strong volume and a bearish EMA trend.
+bool necklineBreakout = doubleTopCandidateActive and barstate.isconfirmed and bar_index > candidateSecondHighBar and close < candidateNeckline
+bool doubleTopVolumeConfirmed = strongVolume
+bool doubleTopTrendConfirmed = bearishTrend
+
+if necklineBreakout
+    if doubleTopVolumeConfirmed and doubleTopTrendConfirmed
+        float patternHeight = math.max(candidateFirstHighPrice, candidateSecondHighPrice) - candidateNeckline
+        doubleTopEntry := close
+        doubleTopStoploss := math.max(candidateFirstHighPrice, candidateSecondHighPrice) + atrOffset
+        doubleTopTarget1 := candidateNeckline - patternHeight
+        doubleTopTarget2 := candidateNeckline - patternHeight * 2.0
+        doubleTopTarget3 := candidateNeckline - patternHeight * 3.0
+        activeRiskReward := getRiskReward(doubleTopEntry, doubleTopStoploss, doubleTopTarget1)
+        activePositionSize := getPositionSize(doubleTopEntry, doubleTopStoploss)
+        activeConfidenceScore := getConfidenceScore(bearishTrend, strongVolume, atrVolatilityConfirmed, candidateSymmetryValid, close < open and breakoutBodyStrength, rsiValue < 50)
+        activeConfidenceLevel := getConfidenceLevel(activeConfidenceScore)
+        doubleTopSignal := true
+
+        // Enter once and distribute the position across three measured targets.
+        strategy.entry("Double Top Short", strategy.short, qty=activePositionSize)
+        strategy.exit("Double Top T1", from_entry="Double Top Short", stop=doubleTopStoploss,
+            limit=doubleTopTarget1, qty_percent=33)
+        strategy.exit("Double Top T2", from_entry="Double Top Short", stop=doubleTopStoploss,
+            limit=doubleTopTarget2, qty_percent=33)
+        strategy.exit("Double Top T3", from_entry="Double Top Short", stop=doubleTopStoploss,
+            limit=doubleTopTarget3, qty_percent=34)
+
+        if showDoubleTop
+            // Connect the two tops, draw the real swing-low neckline, and show
+            // the measured targets. All objects are created after confirmation.
+            line.new(candidateFirstHighBar, candidateFirstHighPrice, candidateSecondHighBar,
+                candidateSecondHighPrice, color=color.red, width=2)
+            line.new(candidateNecklineBar, candidateNeckline, bar_index, candidateNeckline,
+                color=color.orange, width=2)
+            line.new(bar_index, doubleTopTarget1, bar_index + doubleTopTargetBars,
+                doubleTopTarget1, color=color.green, style=line.style_dashed)
+            line.new(bar_index, doubleTopTarget2, bar_index + doubleTopTargetBars,
+                doubleTopTarget2, color=color.green, style=line.style_dashed)
+            line.new(bar_index, doubleTopTarget3, bar_index + doubleTopTargetBars,
+                doubleTopTarget3, color=color.green, style=line.style_dashed)
+
+            label.new(bar_index, doubleTopEntry,
+                "DOUBLE TOP SHORT\nEntry: " + str.tostring(doubleTopEntry, format.mintick) +
+                "\nConfidence: " + str.tostring(activeConfidenceScore) + "% " + activeConfidenceLevel +
+                "\nRR: " + str.tostring(activeRiskReward, "#.##") +
+                "\nQty: " + str.tostring(activePositionSize, "#.####"),
+                style=label.style_label_down, color=color.red, textcolor=color.white)
+            label.new(bar_index, doubleTopStoploss,
+                "SL: " + str.tostring(doubleTopStoploss, format.mintick),
+                style=label.style_label_down, color=color.maroon, textcolor=color.white)
+            label.new(bar_index, doubleTopTarget1,
+                "T1: " + str.tostring(doubleTopTarget1, format.mintick),
+                style=label.style_label_up, color=color.green, textcolor=color.white)
+            label.new(bar_index, doubleTopTarget2,
+                "T2: " + str.tostring(doubleTopTarget2, format.mintick),
+                style=label.style_label_up, color=color.green, textcolor=color.white)
+            label.new(bar_index, doubleTopTarget3,
+                "T3: " + str.tostring(doubleTopTarget3, format.mintick),
+                style=label.style_label_up, color=color.green, textcolor=color.white)
+
+    // A close below the neckline consumes the candidate, regardless of whether
+    // the confirmation filters passed. It cannot be reused or repainted later.
+    doubleTopCandidateActive := false
+
+//==================================================
+// 9. DOUBLE BOTTOM DETECTION
+//==================================================
+
+// Double Bottom uses the mirrored sequence Low -> High -> Low. The candidate
+// is built exclusively from confirmed swings and waits for a closed breakout.
+var bool doubleBottomCandidateActive = false
+var float bottomFirstLowPrice = na
+var int bottomFirstLowBar = na
+var float bottomNeckline = na
+var int bottomNecklineBar = na
+var float bottomSecondLowPrice = na
+var int bottomSecondLowBar = na
+var bool bottomSymmetryValid = false
+
+// Last confirmed Double Bottom trade levels are retained for alerts and users.
+var float doubleBottomEntry = na
+var float doubleBottomStoploss = na
+var float doubleBottomTarget1 = na
+var float doubleBottomTarget2 = na
+var float doubleBottomTarget3 = na
+bool doubleBottomSignal = false
+
+// A new confirmed low can complete exactly the Low -> High -> Low sequence.
+if hasConfirmedLow and getSwingCount() >= 3
+    int bottomLastIndex = getSwingCount() - 1
+    int bottomFirstLowIndex = bottomLastIndex - 2
+    bool sequenceIsDoubleBottom = not array.get(swingIsHigh, bottomFirstLowIndex) and array.get(swingIsHigh, bottomLastIndex - 1) and not array.get(swingIsHigh, bottomLastIndex)
+
+    if sequenceIsDoubleBottom
+        float firstLowPrice = array.get(swingPrices, bottomFirstLowIndex)
+        int firstLowBar = array.get(swingBarIndices, bottomFirstLowIndex)
+        float necklinePrice = array.get(swingPrices, bottomLastIndex - 1)
+        int necklineBar = array.get(swingBarIndices, bottomLastIndex - 1)
+        float secondLowPrice = array.get(swingPrices, bottomLastIndex)
+        int secondLowBar = array.get(swingBarIndices, bottomLastIndex)
+        int lowSpacing = secondLowBar - firstLowBar
+        float lowDifference = math.abs(firstLowPrice - secondLowPrice)
+        bool spacingValid = lowSpacing >= DOUBLE_TOP_MIN_BARS and lowSpacing <= DOUBLE_TOP_MAX_BARS
+        bool priceValid = lowDifference <= atrValue * doubleBottomAtrTolerance
+
+        if spacingValid and priceValid
+            doubleBottomCandidateActive := true
+            bottomFirstLowPrice := firstLowPrice
+            bottomFirstLowBar := firstLowBar
+            bottomNeckline := necklinePrice
+            bottomNecklineBar := necklineBar
+            bottomSecondLowPrice := secondLowPrice
+            bottomSecondLowBar := secondLowBar
+            bottomSymmetryValid := priceValid
+
+// The breakout candle must close above the real neckline. Volume and bullish
+// EMA alignment are required on that same confirmed candle.
+bool bottomNecklineBreakout = doubleBottomCandidateActive and barstate.isconfirmed and bar_index > bottomSecondLowBar and close > bottomNeckline
+bool doubleBottomVolumeConfirmed = strongVolume
+bool doubleBottomTrendConfirmed = bullishTrend
+
+if bottomNecklineBreakout
+    if doubleBottomVolumeConfirmed and doubleBottomTrendConfirmed
+        float bottomPatternHeight = bottomNeckline - math.min(bottomFirstLowPrice, bottomSecondLowPrice)
+        doubleBottomEntry := close
+        doubleBottomStoploss := math.min(bottomFirstLowPrice, bottomSecondLowPrice) - atrOffset
+        doubleBottomTarget1 := bottomNeckline + bottomPatternHeight
+        doubleBottomTarget2 := bottomNeckline + bottomPatternHeight * 2.0
+        doubleBottomTarget3 := bottomNeckline + bottomPatternHeight * 3.0
+        activeRiskReward := getRiskReward(doubleBottomEntry, doubleBottomStoploss, doubleBottomTarget1)
+        activePositionSize := getPositionSize(doubleBottomEntry, doubleBottomStoploss)
+        activeConfidenceScore := getConfidenceScore(bullishTrend, strongVolume, atrVolatilityConfirmed, bottomSymmetryValid, close > open and breakoutBodyStrength, rsiValue > 50)
+        activeConfidenceLevel := getConfidenceLevel(activeConfidenceScore)
+        doubleBottomSignal := true
+
+        // Enter once and distribute the position across three measured targets.
+        strategy.entry("Double Bottom Long", strategy.long, qty=activePositionSize)
+        strategy.exit("Double Bottom T1", from_entry="Double Bottom Long", stop=doubleBottomStoploss,
+            limit=doubleBottomTarget1, qty_percent=33)
+        strategy.exit("Double Bottom T2", from_entry="Double Bottom Long", stop=doubleBottomStoploss,
+            limit=doubleBottomTarget2, qty_percent=33)
+        strategy.exit("Double Bottom T3", from_entry="Double Bottom Long", stop=doubleBottomStoploss,
+            limit=doubleBottomTarget3, qty_percent=34)
+
+        if showDoubleBottom
+            // Draw both lows, the real swing-high neckline, and measured targets
+            // only after all pattern and breakout conditions are confirmed.
+            line.new(bottomFirstLowBar, bottomFirstLowPrice, bottomSecondLowBar,
+                bottomSecondLowPrice, color=color.green, width=2)
+            line.new(bottomNecklineBar, bottomNeckline, bar_index, bottomNeckline,
+                color=color.orange, width=2)
+            line.new(bar_index, doubleBottomTarget1, bar_index + doubleBottomTargetBars,
+                doubleBottomTarget1, color=color.teal, style=line.style_dashed)
+            line.new(bar_index, doubleBottomTarget2, bar_index + doubleBottomTargetBars,
+                doubleBottomTarget2, color=color.teal, style=line.style_dashed)
+            line.new(bar_index, doubleBottomTarget3, bar_index + doubleBottomTargetBars,
+                doubleBottomTarget3, color=color.teal, style=line.style_dashed)
+
+            label.new(bar_index, doubleBottomEntry,
+                "DOUBLE BOTTOM LONG\nEntry: " + str.tostring(doubleBottomEntry, format.mintick) +
+                "\nConfidence: " + str.tostring(activeConfidenceScore) + "% " + activeConfidenceLevel +
+                "\nRR: " + str.tostring(activeRiskReward, "#.##") +
+                "\nQty: " + str.tostring(activePositionSize, "#.####"),
+                style=label.style_label_up, color=color.green, textcolor=color.white)
+            label.new(bar_index, doubleBottomStoploss,
+                "SL: " + str.tostring(doubleBottomStoploss, format.mintick),
+                style=label.style_label_down, color=color.maroon, textcolor=color.white)
+            label.new(bar_index, doubleBottomTarget1,
+                "T1: " + str.tostring(doubleBottomTarget1, format.mintick),
+                style=label.style_label_up, color=color.teal, textcolor=color.white)
+            label.new(bar_index, doubleBottomTarget2,
+                "T2: " + str.tostring(doubleBottomTarget2, format.mintick),
+                style=label.style_label_up, color=color.teal, textcolor=color.white)
+            label.new(bar_index, doubleBottomTarget3,
+                "T3: " + str.tostring(doubleBottomTarget3, format.mintick),
+                style=label.style_label_up, color=color.teal, textcolor=color.white)
+
+    // A close above the neckline consumes the candidate even when a filter
+    // rejects it, preventing a later repaint or reuse of the same pattern.
+    doubleBottomCandidateActive := false
+
+// Alerts fire only after the confirmed breakout and all confirmation filters.
+alertcondition(doubleBottomSignal and activeConfidenceScore > confidenceAlertThreshold, title="Double Bottom Confirmed",
+    message="Smart AI Pattern Detector PRO: Double Bottom confirmed with bullish breakout.")
+alertcondition(doubleTopSignal and activeConfidenceScore > confidenceAlertThreshold, title="Double Top Confirmed",
+    message="Smart AI Pattern Detector PRO: Double Top confirmed with bearish breakout.")
+
+//==================================================
+// 10. HEAD AND SHOULDERS DETECTION
+//==================================================
+
+// A bearish Head and Shoulders is confirmed from the sequence:
+// Left Shoulder -> Neckline Low -> Head -> Neckline Low -> Right Shoulder.
+// All five swings are confirmed before a candidate can be created.
+var bool headShouldersCandidateActive = false
+var float hsLeftShoulderPrice = na
+var int hsLeftShoulderBar = na
+var float hsFirstNecklinePrice = na
+var int hsFirstNecklineBar = na
+var float hsHeadPrice = na
+var int hsHeadBar = na
+var float hsSecondNecklinePrice = na
+var int hsSecondNecklineBar = na
+var float hsRightShoulderPrice = na
+var int hsRightShoulderBar = na
+var bool hsSymmetryValid = false
+
+// Last confirmed Head and Shoulders trade levels are retained for alerts and
+// external integrations.
+var float headShouldersEntry = na
+var float headShouldersStoploss = na
+var float headShouldersTarget1 = na
+var float headShouldersTarget2 = na
+var float headShouldersTarget3 = na
+bool headShouldersSignal = false
+
+// Returns the projected neckline value at a bar. The neckline is based on the
+// two actual swing lows rather than an arbitrary horizontal level.
+getHeadShouldersNeckline(float firstPrice, int firstBar, float secondPrice, int secondBar, int targetBar) =>
+    int span = secondBar - firstBar
+    float slope = safeDivide(secondPrice - firstPrice, span, 0.0)
+    firstPrice + slope * (targetBar - firstBar)
+
+// A new confirmed high can complete the five-swing structure.
+if hasConfirmedHigh and getSwingCount() >= 5
+    int hsLastIndex = getSwingCount() - 1
+    int hsLeftIndex = hsLastIndex - 4
+    bool sequenceIsHeadShoulders = array.get(swingIsHigh, hsLeftIndex) and not array.get(swingIsHigh, hsLastIndex - 3) and array.get(swingIsHigh, hsLastIndex - 2) and not array.get(swingIsHigh, hsLastIndex - 1) and array.get(swingIsHigh, hsLastIndex)
+
+    if sequenceIsHeadShoulders
+        float leftShoulderPrice = array.get(swingPrices, hsLeftIndex)
+        int leftShoulderBar = array.get(swingBarIndices, hsLeftIndex)
+        float firstNecklinePrice = array.get(swingPrices, hsLastIndex - 3)
+        int firstNecklineBar = array.get(swingBarIndices, hsLastIndex - 3)
+        float headPrice = array.get(swingPrices, hsLastIndex - 2)
+        int headBar = array.get(swingBarIndices, hsLastIndex - 2)
+        float secondNecklinePrice = array.get(swingPrices, hsLastIndex - 1)
+        int secondNecklineBar = array.get(swingBarIndices, hsLastIndex - 1)
+        float rightShoulderPrice = array.get(swingPrices, hsLastIndex)
+        int rightShoulderBar = array.get(swingBarIndices, hsLastIndex)
+
+        float shoulderDifference = math.abs(leftShoulderPrice - rightShoulderPrice)
+        float shoulderTolerance = atrValue * hsShoulderToleranceAtr
+        float headExcess = headPrice - math.max(leftShoulderPrice, rightShoulderPrice)
+        bool shouldersValid = shoulderDifference <= shoulderTolerance
+        bool headValid = headExcess >= atrValue * hsMinimumHeadAtr
+        bool necklineValid = firstNecklinePrice < math.min(leftShoulderPrice, headPrice) and secondNecklinePrice < math.min(headPrice, rightShoulderPrice)
+
+        if shouldersValid and headValid and necklineValid
+            headShouldersCandidateActive := true
+            hsLeftShoulderPrice := leftShoulderPrice
+            hsLeftShoulderBar := leftShoulderBar
+            hsFirstNecklinePrice := firstNecklinePrice
+            hsFirstNecklineBar := firstNecklineBar
+            hsHeadPrice := headPrice
+            hsHeadBar := headBar
+            hsSecondNecklinePrice := secondNecklinePrice
+            hsSecondNecklineBar := secondNecklineBar
+            hsRightShoulderPrice := rightShoulderPrice
+            hsRightShoulderBar := rightShoulderBar
+            hsSymmetryValid := shouldersValid
+
+// Breakdown is evaluated only after the right shoulder and on a closed candle.
+float currentHsNeckline = headShouldersCandidateActive ? getHeadShouldersNeckline(hsFirstNecklinePrice, hsFirstNecklineBar, hsSecondNecklinePrice, hsSecondNecklineBar, bar_index) : na
+bool headShouldersBreakdown = headShouldersCandidateActive and barstate.isconfirmed and bar_index > hsRightShoulderBar and close < currentHsNeckline
+bool headShouldersVolumeConfirmed = strongVolume
+bool headShouldersTrendConfirmed = bearishTrend
+
+if headShouldersBreakdown
+    if headShouldersVolumeConfirmed and headShouldersTrendConfirmed
+        float hsPatternHeight = hsHeadPrice - currentHsNeckline
+        headShouldersEntry := close
+        headShouldersStoploss := hsHeadPrice + atrOffset
+        headShouldersTarget1 := currentHsNeckline - hsPatternHeight
+        headShouldersTarget2 := currentHsNeckline - hsPatternHeight * 2.0
+        headShouldersTarget3 := currentHsNeckline - hsPatternHeight * 3.0
+        activeRiskReward := getRiskReward(headShouldersEntry, headShouldersStoploss, headShouldersTarget1)
+        activePositionSize := getPositionSize(headShouldersEntry, headShouldersStoploss)
+        activeConfidenceScore := getConfidenceScore(bearishTrend, strongVolume, atrVolatilityConfirmed, hsSymmetryValid, close < open and breakoutBodyStrength, rsiValue < 50)
+        activeConfidenceLevel := getConfidenceLevel(activeConfidenceScore)
+        headShouldersSignal := true
+
+        // Enter once and distribute the position across three measured targets.
+        strategy.entry("Head Shoulders Short", strategy.short, qty=activePositionSize)
+        strategy.exit("Head Shoulders T1", from_entry="Head Shoulders Short", stop=headShouldersStoploss,
+            limit=headShouldersTarget1, qty_percent=33)
+        strategy.exit("Head Shoulders T2", from_entry="Head Shoulders Short", stop=headShouldersStoploss,
+            limit=headShouldersTarget2, qty_percent=33)
+        strategy.exit("Head Shoulders T3", from_entry="Head Shoulders Short", stop=headShouldersStoploss,
+            limit=headShouldersTarget3, qty_percent=34)
+
+        if showHeadShoulders
+            // Draw the three shoulders/head, both neckline anchors, the
+            // projected neckline, and all measured targets after confirmation.
+            line.new(hsLeftShoulderBar, hsLeftShoulderPrice, hsHeadBar, hsHeadPrice,
+                color=color.red, width=2)
+            line.new(hsHeadBar, hsHeadPrice, hsRightShoulderBar, hsRightShoulderPrice,
+                color=color.red, width=2)
+            line.new(hsFirstNecklineBar, hsFirstNecklinePrice, hsSecondNecklineBar,
+                hsSecondNecklinePrice, color=color.orange, width=2)
+            line.new(hsSecondNecklineBar, hsSecondNecklinePrice, bar_index,
+                currentHsNeckline, color=color.orange, width=2)
+            line.new(bar_index, headShouldersTarget1, bar_index + hsTargetBars,
+                headShouldersTarget1, color=color.green, style=line.style_dashed)
+            line.new(bar_index, headShouldersTarget2, bar_index + hsTargetBars,
+                headShouldersTarget2, color=color.green, style=line.style_dashed)
+            line.new(bar_index, headShouldersTarget3, bar_index + hsTargetBars,
+                headShouldersTarget3, color=color.green, style=line.style_dashed)
+
+            label.new(hsLeftShoulderBar, hsLeftShoulderPrice, "LS",
+                style=label.style_label_down, color=color.red, textcolor=color.white)
+            label.new(hsHeadBar, hsHeadPrice, "HEAD",
+                style=label.style_label_down, color=color.maroon, textcolor=color.white)
+            label.new(hsRightShoulderBar, hsRightShoulderPrice, "RS",
+                style=label.style_label_down, color=color.red, textcolor=color.white)
+            label.new(bar_index, headShouldersEntry,
+                "H&S BREAKDOWN\nEntry: " + str.tostring(headShouldersEntry, format.mintick) +
+                "\nConfidence: " + str.tostring(activeConfidenceScore) + "% " + activeConfidenceLevel +
+                "\nRR: " + str.tostring(activeRiskReward, "#.##") +
+                "\nQty: " + str.tostring(activePositionSize, "#.####"),
+                style=label.style_label_down, color=color.red, textcolor=color.white)
+            label.new(bar_index, headShouldersStoploss,
+                "SL: " + str.tostring(headShouldersStoploss, format.mintick),
+                style=label.style_label_down, color=color.maroon, textcolor=color.white)
+            label.new(bar_index, headShouldersTarget1,
+                "T1: " + str.tostring(headShouldersTarget1, format.mintick),
+                style=label.style_label_up, color=color.green, textcolor=color.white)
+            label.new(bar_index, headShouldersTarget2,
+                "T2: " + str.tostring(headShouldersTarget2, format.mintick),
+                style=label.style_label_up, color=color.green, textcolor=color.white)
+            label.new(bar_index, headShouldersTarget3,
+                "T3: " + str.tostring(headShouldersTarget3, format.mintick),
+                style=label.style_label_up, color=color.green, textcolor=color.white)
+
+    // A neckline breakdown consumes the candidate, even when a confirmation
+    // filter rejects it. This prevents delayed or repainting signals.
+    headShouldersCandidateActive := false
+
+alertcondition(headShouldersSignal and activeConfidenceScore > confidenceAlertThreshold, title="Head and Shoulders Breakdown",
+    message="Smart AI Pattern Detector PRO: Head and Shoulders breakdown confirmed.")
+
+//==================================================
+// 11. INVERSE HEAD AND SHOULDERS
+//==================================================
+
+// Mirrored bullish structure:
+// Left Shoulder Low -> Neckline High -> Head Low -> Neckline High -> Right Shoulder Low.
+var bool inverseHsCandidateActive = false
+var float inverseHsLeftPrice = na
+var int inverseHsLeftBar = na
+var float inverseHsFirstNecklinePrice = na
+var int inverseHsFirstNecklineBar = na
+var float inverseHsHeadPrice = na
+var int inverseHsHeadBar = na
+var float inverseHsSecondNecklinePrice = na
+var int inverseHsSecondNecklineBar = na
+var float inverseHsRightPrice = na
+var int inverseHsRightBar = na
+var bool inverseHsSymmetryValid = false
+
+var float inverseHsEntry = na
+var float inverseHsStoploss = na
+var float inverseHsTarget1 = na
+var float inverseHsTarget2 = na
+var float inverseHsTarget3 = na
+bool inverseHsSignal = false
+
+getInverseHeadShouldersNeckline(float firstPrice, int firstBar, float secondPrice, int secondBar, int targetBar) =>
+    int span = secondBar - firstBar
+    float slope = safeDivide(secondPrice - firstPrice, span, 0.0)
+    firstPrice + slope * (targetBar - firstBar)
+
+if hasConfirmedLow and getSwingCount() >= 5
+    int inverseLastIndex = getSwingCount() - 1
+    int inverseLeftIndex = inverseLastIndex - 4
+    bool sequenceIsInverseHs = not array.get(swingIsHigh, inverseLeftIndex) and array.get(swingIsHigh, inverseLastIndex - 3) and not array.get(swingIsHigh, inverseLastIndex - 2) and array.get(swingIsHigh, inverseLastIndex - 1) and not array.get(swingIsHigh, inverseLastIndex)
+
+    if sequenceIsInverseHs
+        float leftPrice = array.get(swingPrices, inverseLeftIndex)
+        int leftBar = array.get(swingBarIndices, inverseLeftIndex)
+        float firstNecklinePrice = array.get(swingPrices, inverseLastIndex - 3)
+        int firstNecklineBar = array.get(swingBarIndices, inverseLastIndex - 3)
+        float headPrice = array.get(swingPrices, inverseLastIndex - 2)
+        int headBar = array.get(swingBarIndices, inverseLastIndex - 2)
+        float secondNecklinePrice = array.get(swingPrices, inverseLastIndex - 1)
+        int secondNecklineBar = array.get(swingBarIndices, inverseLastIndex - 1)
+        float rightPrice = array.get(swingPrices, inverseLastIndex)
+        int rightBar = array.get(swingBarIndices, inverseLastIndex)
+        float shoulderDifference = math.abs(leftPrice - rightPrice)
+        float headExcess = math.min(leftPrice, rightPrice) - headPrice
+        bool shouldersValid = shoulderDifference <= atrValue * hsShoulderToleranceAtr
+        bool headValid = headExcess >= atrValue * hsMinimumHeadAtr
+        bool necklineValid = firstNecklinePrice > math.max(leftPrice, headPrice) and secondNecklinePrice > math.max(headPrice, rightPrice)
+
+        if shouldersValid and headValid and necklineValid
+            inverseHsCandidateActive := true
+            inverseHsLeftPrice := leftPrice
+            inverseHsLeftBar := leftBar
+            inverseHsFirstNecklinePrice := firstNecklinePrice
+            inverseHsFirstNecklineBar := firstNecklineBar
+            inverseHsHeadPrice := headPrice
+            inverseHsHeadBar := headBar
+            inverseHsSecondNecklinePrice := secondNecklinePrice
+            inverseHsSecondNecklineBar := secondNecklineBar
+            inverseHsRightPrice := rightPrice
+            inverseHsRightBar := rightBar
+            inverseHsSymmetryValid := shouldersValid
+
+float currentInverseHsNeckline = inverseHsCandidateActive ? getInverseHeadShouldersNeckline(inverseHsFirstNecklinePrice, inverseHsFirstNecklineBar, inverseHsSecondNecklinePrice, inverseHsSecondNecklineBar, bar_index) : na
+bool inverseHsBreakout = inverseHsCandidateActive and barstate.isconfirmed and bar_index > inverseHsRightBar and close > currentInverseHsNeckline
+
+if inverseHsBreakout
+    if strongVolume and bullishTrend
+        float inverseHsPatternHeight = currentInverseHsNeckline - inverseHsHeadPrice
+        inverseHsEntry := close
+        inverseHsStoploss := inverseHsHeadPrice - atrOffset
+        inverseHsTarget1 := currentInverseHsNeckline + inverseHsPatternHeight
+        inverseHsTarget2 := currentInverseHsNeckline + inverseHsPatternHeight * 2.0
+        inverseHsTarget3 := currentInverseHsNeckline + inverseHsPatternHeight * 3.0
+        activeRiskReward := getRiskReward(inverseHsEntry, inverseHsStoploss, inverseHsTarget1)
+        activePositionSize := getPositionSize(inverseHsEntry, inverseHsStoploss)
+        activeConfidenceScore := getConfidenceScore(bullishTrend, strongVolume, atrVolatilityConfirmed, inverseHsSymmetryValid, close > open and breakoutBodyStrength, rsiValue > 50)
+        activeConfidenceLevel := getConfidenceLevel(activeConfidenceScore)
+        inverseHsSignal := true
+
+        strategy.entry("Inverse Head Shoulders Long", strategy.long, qty=activePositionSize)
+        strategy.exit("Inverse H&S T1", from_entry="Inverse Head Shoulders Long", stop=inverseHsStoploss, limit=inverseHsTarget1, qty_percent=33)
+        strategy.exit("Inverse H&S T2", from_entry="Inverse Head Shoulders Long", stop=inverseHsStoploss, limit=inverseHsTarget2, qty_percent=33)
+        strategy.exit("Inverse H&S T3", from_entry="Inverse Head Shoulders Long", stop=inverseHsStoploss, limit=inverseHsTarget3, qty_percent=34)
+
+        if showInverseHeadShoulders
+            line.new(inverseHsLeftBar, inverseHsLeftPrice, inverseHsHeadBar, inverseHsHeadPrice, color=color.green, width=2)
+            line.new(inverseHsHeadBar, inverseHsHeadPrice, inverseHsRightBar, inverseHsRightPrice, color=color.green, width=2)
+            line.new(inverseHsFirstNecklineBar, inverseHsFirstNecklinePrice, inverseHsSecondNecklineBar, inverseHsSecondNecklinePrice, color=color.orange, width=2)
+            line.new(inverseHsSecondNecklineBar, inverseHsSecondNecklinePrice, bar_index, currentInverseHsNeckline, color=color.orange, width=2)
+            line.new(bar_index, inverseHsTarget1, bar_index + hsTargetBars, inverseHsTarget1, color=color.teal, style=line.style_dashed)
+            line.new(bar_index, inverseHsTarget2, bar_index + hsTargetBars, inverseHsTarget2, color=color.teal, style=line.style_dashed)
+            line.new(bar_index, inverseHsTarget3, bar_index + hsTargetBars, inverseHsTarget3, color=color.teal, style=line.style_dashed)
+            label.new(inverseHsLeftBar, inverseHsLeftPrice, "LS", style=label.style_label_up, color=color.green, textcolor=color.white)
+            label.new(inverseHsHeadBar, inverseHsHeadPrice, "HEAD", style=label.style_label_up, color=color.teal, textcolor=color.white)
+            label.new(inverseHsRightBar, inverseHsRightPrice, "RS", style=label.style_label_up, color=color.green, textcolor=color.white)
+            label.new(bar_index, inverseHsEntry, "INVERSE H&S LONG\nEntry: " + str.tostring(inverseHsEntry, format.mintick) + "\nConfidence: " + str.tostring(activeConfidenceScore) + "% " + activeConfidenceLevel + "\nRR: " + str.tostring(activeRiskReward, "#.##") + "\nQty: " + str.tostring(activePositionSize, "#.####"), style=label.style_label_up, color=color.green, textcolor=color.white)
+
+    inverseHsCandidateActive := false
+
+alertcondition(inverseHsSignal and activeConfidenceScore > confidenceAlertThreshold, title="Inverse Head and Shoulders Breakout", message="Smart AI Pattern Detector PRO: Inverse Head and Shoulders breakout confirmed.")
+
+//==================================================
+// 13. STRATEGY PERFORMANCE ENGINE
+//==================================================
+
+// Every confirmed pattern uses strategy.entry() and strategy.exit(). These
+// derived metrics provide stable, readable performance statistics for the
+// dashboard without adding repainting calculations.
+float closedTradeCount = strategy.closedtrades
+float winRate = closedTradeCount > 0 ? strategy.wintrades / closedTradeCount * 100.0 : na
+float profitFactor = strategy.grossloss != 0.0 ? strategy.grossprofit / math.abs(strategy.grossloss) : na
+float averageTrade = closedTradeCount > 0 ? strategy.netprofit / closedTradeCount : na
+float maximumDrawdown = strategy.max_drawdown
+float netProfit = strategy.netprofit
+
+//==================================================
+// 14. WEBHOOK ALERT SYSTEM
+//==================================================
+
+// Dynamic alert() messages are JSON-compatible and include all requested
+// fields. Create a TradingView alert with "Any alert() function call".
+buildWebhookMessage(string patternName, float entryPrice, float stopPrice, float targetOne, float targetTwo, float targetThree, float confidence) =>
+    "{\"pattern\":\"" + patternName + "\",\"symbol\":\"" + syminfo.tickerid + "\",\"timeframe\":\"" + timeframe.period + "\",\"entry\":" + str.tostring(entryPrice, format.mintick) + ",\"stoploss\":" + str.tostring(stopPrice, format.mintick) + ",\"target1\":" + str.tostring(targetOne, format.mintick) + ",\"target2\":" + str.tostring(targetTwo, format.mintick) + ",\"target3\":" + str.tostring(targetThree, format.mintick) + ",\"confidence\":" + str.tostring(confidence, "#.##") + "}"
+
+if doubleTopSignal and activeConfidenceScore > confidenceAlertThreshold
+    alert(buildWebhookMessage("Double Top", doubleTopEntry, doubleTopStoploss, doubleTopTarget1, doubleTopTarget2, doubleTopTarget3, activeConfidenceScore), alert.freq_once_per_bar_close)
+if doubleBottomSignal and activeConfidenceScore > confidenceAlertThreshold
+    alert(buildWebhookMessage("Double Bottom", doubleBottomEntry, doubleBottomStoploss, doubleBottomTarget1, doubleBottomTarget2, doubleBottomTarget3, activeConfidenceScore), alert.freq_once_per_bar_close)
+if headShouldersSignal and activeConfidenceScore > confidenceAlertThreshold
+    alert(buildWebhookMessage("Head and Shoulders", headShouldersEntry, headShouldersStoploss, headShouldersTarget1, headShouldersTarget2, headShouldersTarget3, activeConfidenceScore), alert.freq_once_per_bar_close)
+if inverseHsSignal and activeConfidenceScore > confidenceAlertThreshold
+    alert(buildWebhookMessage("Inverse Head and Shoulders", inverseHsEntry, inverseHsStoploss, inverseHsTarget1, inverseHsTarget2, inverseHsTarget3, activeConfidenceScore), alert.freq_once_per_bar_close)
+
+//==================================================
+// 11. DASHBOARD
+//==================================================
+
+// The dashboard is written only on the last bar to avoid unnecessary table
+// updates while preserving a stable, compact presentation on the chart.
+var table dashboard = table.new(position.top_right, 2, 17, bgcolor=color.new(color.black, 12),
+    frame_color=color.new(color.silver, 35), frame_width=1, border_color=color.new(color.silver, 70), border_width=1)
+
+string dashboardTrend = bullishTrend ? "BULLISH" : bearishTrend ? "BEARISH" : "NEUTRAL"
+string dashboardPattern = doubleTopSignal ? "DOUBLE TOP" : doubleBottomSignal ? "DOUBLE BOTTOM" : headShouldersSignal ? "HEAD & SHOULDERS" : inverseHsSignal ? "INVERSE H&S" : doubleTopCandidateActive ? "DOUBLE TOP (SETUP)" : doubleBottomCandidateActive ? "DOUBLE BOTTOM (SETUP)" : headShouldersCandidateActive ? "H&S (SETUP)" : inverseHsCandidateActive ? "INVERSE H&S (SETUP)" : "NONE"
+float dashboardConfidence = activeConfidenceScore > 0 ? activeConfidenceScore : doubleTopCandidateActive or doubleBottomCandidateActive or headShouldersCandidateActive or inverseHsCandidateActive ? 70.0 : 0.0
+
+float dashboardEntry = doubleTopSignal ? doubleTopEntry : doubleBottomSignal ? doubleBottomEntry : headShouldersSignal ? headShouldersEntry : inverseHsSignal ? inverseHsEntry : na
+float dashboardStop = doubleTopSignal ? doubleTopStoploss : doubleBottomSignal ? doubleBottomStoploss : headShouldersSignal ? headShouldersStoploss : inverseHsSignal ? inverseHsStoploss : na
+float dashboardTarget1 = doubleTopSignal ? doubleTopTarget1 : doubleBottomSignal ? doubleBottomTarget1 : headShouldersSignal ? headShouldersTarget1 : inverseHsSignal ? inverseHsTarget1 : na
+float dashboardTarget2 = doubleTopSignal ? doubleTopTarget2 : doubleBottomSignal ? doubleBottomTarget2 : headShouldersSignal ? headShouldersTarget2 : inverseHsSignal ? inverseHsTarget2 : na
+float dashboardTarget3 = doubleTopSignal ? doubleTopTarget3 : doubleBottomSignal ? doubleBottomTarget3 : headShouldersSignal ? headShouldersTarget3 : inverseHsSignal ? inverseHsTarget3 : na
+float dashboardRisk = not na(dashboardEntry) and not na(dashboardStop) ? math.abs(dashboardEntry - dashboardStop) : na
+float dashboardReward = not na(dashboardEntry) and not na(dashboardTarget1) ? math.abs(dashboardTarget1 - dashboardEntry) : na
+float dashboardRiskReward = not na(activeRiskReward) ? activeRiskReward : safeDivide(dashboardReward, dashboardRisk, na)
+string dashboardVolume = not hasVolumeData ? "N/A" : strongVolume ? "STRONG" : "NORMAL"
+color dashboardTrendColor = bullishTrend ? color.lime : bearishTrend ? color.red : color.silver
+color dashboardPatternColor = dashboardPattern == "NONE" ? color.silver : color.yellow
+
+formatDashboardPrice(float value) =>
+    na(value) ? "—" : str.tostring(value, format.mintick)
+
+formatDashboardNumber(float value) =>
+    na(value) ? "—" : str.tostring(value, "#.##")
+
+if barstate.islast
+    if showDashboard
+        table.cell(dashboard, 0, 0, "SAPD PRO", text_color=color.white, bgcolor=color.rgb(25, 45, 72), text_size=size.small)
+        table.cell(dashboard, 1, 0, "LIVE", text_color=color.aqua, bgcolor=color.rgb(25, 45, 72), text_size=size.small)
+        table.cell(dashboard, 0, 1, "Current Trend", text_color=color.silver, bgcolor=color.rgb(30, 34, 42), text_halign=text.align_left)
+        table.cell(dashboard, 1, 1, dashboardTrend, text_color=dashboardTrendColor, bgcolor=color.rgb(30, 34, 42), text_halign=text.align_right)
+        table.cell(dashboard, 0, 2, "Detected Pattern", text_color=color.silver, bgcolor=color.rgb(24, 28, 35), text_halign=text.align_left)
+        table.cell(dashboard, 1, 2, dashboardPattern, text_color=dashboardPatternColor, bgcolor=color.rgb(24, 28, 35), text_halign=text.align_right)
+        table.cell(dashboard, 0, 3, "Pattern Confidence", text_color=color.silver, bgcolor=color.rgb(30, 34, 42), text_halign=text.align_left)
+        table.cell(dashboard, 1, 3, formatDashboardNumber(dashboardConfidence) + "% " + (dashboardConfidence >= 80 ? "HIGH" : dashboardConfidence >= 50 ? "MEDIUM" : "LOW"), text_color=dashboardConfidence >= 80 ? color.lime : dashboardConfidence >= 50 ? color.orange : color.red, bgcolor=color.rgb(30, 34, 42), text_halign=text.align_right)
+        table.cell(dashboard, 0, 4, "Entry Price", text_color=color.silver, bgcolor=color.rgb(24, 28, 35), text_halign=text.align_left)
+        table.cell(dashboard, 1, 4, formatDashboardPrice(dashboardEntry), text_color=color.white, bgcolor=color.rgb(24, 28, 35), text_halign=text.align_right)
+        table.cell(dashboard, 0, 5, "Stop Loss", text_color=color.silver, bgcolor=color.rgb(30, 34, 42), text_halign=text.align_left)
+        table.cell(dashboard, 1, 5, formatDashboardPrice(dashboardStop), text_color=color.red, bgcolor=color.rgb(30, 34, 42), text_halign=text.align_right)
+        table.cell(dashboard, 0, 6, "Target 1", text_color=color.silver, bgcolor=color.rgb(24, 28, 35), text_halign=text.align_left)
+        table.cell(dashboard, 1, 6, formatDashboardPrice(dashboardTarget1), text_color=color.lime, bgcolor=color.rgb(24, 28, 35), text_halign=text.align_right)
+        table.cell(dashboard, 0, 7, "Target 2", text_color=color.silver, bgcolor=color.rgb(30, 34, 42), text_halign=text.align_left)
+        table.cell(dashboard, 1, 7, formatDashboardPrice(dashboardTarget2), text_color=color.lime, bgcolor=color.rgb(30, 34, 42), text_halign=text.align_right)
+        table.cell(dashboard, 0, 8, "Target 3", text_color=color.silver, bgcolor=color.rgb(24, 28, 35), text_halign=text.align_left)
+        table.cell(dashboard, 1, 8, formatDashboardPrice(dashboardTarget3), text_color=color.lime, bgcolor=color.rgb(24, 28, 35), text_halign=text.align_right)
+        table.cell(dashboard, 0, 9, "Risk / Reward", text_color=color.silver, bgcolor=color.rgb(30, 34, 42), text_halign=text.align_left)
+        table.cell(dashboard, 1, 9, formatDashboardNumber(dashboardRiskReward), text_color=color.orange, bgcolor=color.rgb(30, 34, 42), text_halign=text.align_right)
+        table.cell(dashboard, 0, 10, "ATR / Volume", text_color=color.silver, bgcolor=color.rgb(24, 28, 35), text_halign=text.align_left)
+        table.cell(dashboard, 1, 10, formatDashboardPrice(atrValue) + " / " + dashboardVolume, text_color=strongVolume ? color.lime : color.silver, bgcolor=color.rgb(24, 28, 35), text_halign=text.align_right)
+        table.cell(dashboard, 0, 11, "Risk % / Position Size", text_color=color.silver, bgcolor=color.rgb(30, 34, 42), text_halign=text.align_left)
+        table.cell(dashboard, 1, 11, str.tostring(accountRiskPercent, "#.##") + "% / " + formatDashboardNumber(activePositionSize), text_color=color.aqua, bgcolor=color.rgb(30, 34, 42), text_halign=text.align_right)
+        table.cell(dashboard, 0, 12, "Win Rate", text_color=color.silver, bgcolor=color.rgb(24, 28, 35), text_halign=text.align_left)
+        table.cell(dashboard, 1, 12, formatDashboardNumber(winRate) + "%", text_color=color.aqua, bgcolor=color.rgb(24, 28, 35), text_halign=text.align_right)
+        table.cell(dashboard, 0, 13, "Profit Factor", text_color=color.silver, bgcolor=color.rgb(30, 34, 42), text_halign=text.align_left)
+        table.cell(dashboard, 1, 13, formatDashboardNumber(profitFactor), text_color=color.orange, bgcolor=color.rgb(30, 34, 42), text_halign=text.align_right)
+        table.cell(dashboard, 0, 14, "Average Trade", text_color=color.silver, bgcolor=color.rgb(24, 28, 35), text_halign=text.align_left)
+        table.cell(dashboard, 1, 14, formatDashboardNumber(averageTrade), text_color=averageTrade >= 0 ? color.lime : color.red, bgcolor=color.rgb(24, 28, 35), text_halign=text.align_right)
+        table.cell(dashboard, 0, 15, "Max Drawdown", text_color=color.silver, bgcolor=color.rgb(30, 34, 42), text_halign=text.align_left)
+        table.cell(dashboard, 1, 15, formatDashboardNumber(maximumDrawdown), text_color=color.red, bgcolor=color.rgb(30, 34, 42), text_halign=text.align_right)
+        table.cell(dashboard, 0, 16, "Net Profit", text_color=color.silver, bgcolor=color.rgb(24, 28, 35), text_halign=text.align_left)
+        table.cell(dashboard, 1, 16, formatDashboardNumber(netProfit), text_color=netProfit >= 0 ? color.lime : color.red, bgcolor=color.rgb(24, 28, 35), text_halign=text.align_right)
+    else
+        table.clear(dashboard, 0, 0, 1, 16)
